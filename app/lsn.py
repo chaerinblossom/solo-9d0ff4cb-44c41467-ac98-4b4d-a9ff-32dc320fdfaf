@@ -10,10 +10,15 @@ import math
 import re
 
 _LSN_RE = re.compile(r"^([0-9A-Fa-f]{1,8})/([0-9A-Fa-f]{1,8})$")
-# PostgreSQL uses uint64 LSNs, but SQLite INTEGER is signed 64-bit.  Drill
-# databases are far below this ceiling, so reject it explicitly instead of
-# letting SQLite silently store a float.
-_MAX_LSN = (1 << 63) - 1
+# PostgreSQL LSNs are unsigned 64-bit: 0/0 .. FFFFFFFF/FFFFFFFF.
+_MAX_LSN = (1 << 64) - 1
+
+# SQLite INTEGER is signed 64-bit, so a logical LSN >= 2**63 (e.g. the very
+# common 80000000/0) cannot be stored verbatim.  Values are therefore biased
+# by 2**63 on write and un-biased on read, which maps the full uint64 range
+# onto int64 while preserving ordering.  The bias is a storage detail only:
+# every API/JSON/fingerprint value stays a logical LSN.
+_STORAGE_BIAS = 1 << 63
 
 
 def parse_lsn(value: str | int) -> int:
@@ -56,13 +61,28 @@ def normalize_lsn(value: str | int) -> str:
     return format_lsn(parse_lsn(value))
 
 
+def to_stored(value: int) -> int:
+    """Encode a logical LSN for the signed-64-bit SQLite column."""
+    if not 0 <= value <= _MAX_LSN:
+        raise ValueError("LSN 超出 64 位无符号整数范围")
+    return value - _STORAGE_BIAS
+
+
+def from_stored(stored: int) -> int:
+    """Decode a stored SQLite value back into a logical LSN."""
+    value = int(stored) + _STORAGE_BIAS
+    if not 0 <= value <= _MAX_LSN:
+        raise ValueError(f"数据库中的 LSN 编码越界: {stored!r}")
+    return value
+
+
 def human_bytes(value: int) -> str:
     """Binary byte formatting used in operator-facing responses."""
     if value < 0:
         raise ValueError("字节数不能为负")
     if value == 0:
         return "0 B"
-    units = ("B", "KiB", "MiB", "GiB", "TiB", "PiB")
+    units = ("B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB")
     exponent = min(int(math.log(value, 1024)), len(units) - 1)
     amount = value / (1024**exponent)
     if exponent == 0:

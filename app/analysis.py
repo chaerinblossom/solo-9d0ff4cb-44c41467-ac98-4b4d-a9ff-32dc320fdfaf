@@ -6,7 +6,7 @@ import sqlite3
 from typing import Any, Iterable
 
 from .db import utc_now
-from .lsn import format_lsn, human_bytes
+from .lsn import format_lsn, from_stored, human_bytes
 
 # Subscription states that count as "still in use".  Only an explicitly
 # disabled subscription stops blocking deletion of its slot.
@@ -21,32 +21,42 @@ _LSN_FIELDS = {"restart_lsn", "confirmed_flush_lsn", "confirmed_lsn", "wal_bound
 
 
 def load_snapshot(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Load the inventory with LSNs decoded to logical (uint64) values.
+
+    Everything downstream -- views, plans, fingerprints, diffs and the JSON
+    snapshots stored on previews -- works on logical LSNs only, so a v1->v2
+    storage migration leaves fingerprints byte-identical.
+    """
     cluster = conn.execute(
         "SELECT wal_boundary_lsn, revision, updated_at FROM cluster WHERE id = 1"
     ).fetchone()
     if cluster is None:
         raise RuntimeError("cluster 行缺失，数据库未初始化")
-    slots = [
-        dict(row)
-        for row in conn.execute(
-            """
-            SELECT name, slot_type, restart_lsn, confirmed_flush_lsn, active, disabled,
-                   wal_status, plugin, note, updated_at
-            FROM slots ORDER BY name
-            """
-        )
-    ]
-    subscriptions = [
-        dict(row)
-        for row in conn.execute(
-            """
-            SELECT name, slot_name, status, confirmed_lsn, note, updated_at
-            FROM subscriptions ORDER BY name
-            """
-        )
-    ]
+    slots = []
+    for row in conn.execute(
+        """
+        SELECT name, slot_type, restart_lsn, confirmed_flush_lsn, active, disabled,
+               wal_status, plugin, note, updated_at
+        FROM slots ORDER BY name
+        """
+    ):
+        slot = dict(row)
+        slot["restart_lsn"] = from_stored(slot["restart_lsn"])
+        if slot["confirmed_flush_lsn"] is not None:
+            slot["confirmed_flush_lsn"] = from_stored(slot["confirmed_flush_lsn"])
+        slots.append(slot)
+    subscriptions = []
+    for row in conn.execute(
+        """
+        SELECT name, slot_name, status, confirmed_lsn, note, updated_at
+        FROM subscriptions ORDER BY name
+        """
+    ):
+        sub = dict(row)
+        sub["confirmed_lsn"] = from_stored(sub["confirmed_lsn"])
+        subscriptions.append(sub)
     return {
-        "wal_boundary_lsn": int(cluster["wal_boundary_lsn"]),
+        "wal_boundary_lsn": from_stored(cluster["wal_boundary_lsn"]),
         "revision": int(cluster["revision"]),
         "updated_at": int(cluster["updated_at"]),
         "slots": slots,

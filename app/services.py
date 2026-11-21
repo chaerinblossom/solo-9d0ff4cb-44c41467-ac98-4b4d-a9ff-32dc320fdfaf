@@ -18,7 +18,7 @@ from .analysis import (
 )
 from .config import Settings
 from .errors import Conflict, DrillError, NotFound
-from .lsn import format_lsn, parse_lsn
+from .lsn import format_lsn, from_stored, parse_lsn, to_stored
 
 # Server-side guard: the drill service owns the SQLite file, so every request
 # is serialized behind this lock in addition to BEGIN IMMEDIATE.  Tests and
@@ -50,11 +50,11 @@ def update_cluster_boundary(conn: sqlite3.Connection, lsn: str, *, actor: str = 
     now = db.utc_now()
     with _WRITE_LOCK, db.transaction(conn):
         row = conn.execute("SELECT wal_boundary_lsn FROM cluster WHERE id = 1").fetchone()
-        before = int(row["wal_boundary_lsn"])
+        before = from_stored(row["wal_boundary_lsn"])
         new_value = parse_lsn(lsn)
         conn.execute(
             "UPDATE cluster SET wal_boundary_lsn = ?, updated_at = ? WHERE id = 1",
-            (new_value, now),
+            (to_stored(new_value), now),
         )
         _touch(conn, now, "WAL 边界已被更新，旧预览失效", "wal_boundary_updated")
         return {
@@ -90,8 +90,8 @@ def create_slot(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str, 
             (
                 payload["name"],
                 payload["slot_type"],
-                parse_lsn(payload["restart_lsn"]),
-                parse_lsn(payload["confirmed_flush_lsn"])
+                to_stored(parse_lsn(payload["restart_lsn"])),
+                to_stored(parse_lsn(payload["confirmed_flush_lsn"]))
                 if payload["confirmed_flush_lsn"] is not None
                 else None,
                 int(payload["active"]),
@@ -113,6 +113,11 @@ def update_slot(conn: sqlite3.Connection, name: str, patch: dict[str, Any]) -> d
         if row is None:
             raise NotFound(f"槽 {name} 不存在")
         merged = dict(row)
+        # Row values are storage-encoded; decode before merging the patch so
+        # every value below is a logical LSN.
+        merged["restart_lsn"] = from_stored(merged["restart_lsn"])
+        if merged["confirmed_flush_lsn"] is not None:
+            merged["confirmed_flush_lsn"] = from_stored(merged["confirmed_flush_lsn"])
         for key, value in patch.items():
             if key in {"restart_lsn", "confirmed_flush_lsn"} and value is not None:
                 value = parse_lsn(value)
@@ -127,8 +132,10 @@ def update_slot(conn: sqlite3.Connection, name: str, patch: dict[str, Any]) -> d
             """,
             (
                 merged["slot_type"],
-                merged["restart_lsn"],
-                merged["confirmed_flush_lsn"],
+                to_stored(merged["restart_lsn"]),
+                to_stored(merged["confirmed_flush_lsn"])
+                if merged["confirmed_flush_lsn"] is not None
+                else None,
                 int(merged["active"]),
                 int(merged["disabled"]),
                 merged["wal_status"],
@@ -207,7 +214,7 @@ def create_subscription(conn: sqlite3.Connection, payload: dict[str, Any]) -> di
                 payload["name"],
                 payload["slot_name"],
                 payload["status"],
-                parse_lsn(payload["confirmed_lsn"]),
+                to_stored(parse_lsn(payload["confirmed_lsn"])),
                 payload["note"],
                 now,
             ),
@@ -224,8 +231,8 @@ def get_subscription(conn: sqlite3.Connection, name: str) -> dict[str, Any]:
 
 
 def subscription_view(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
-    boundary = int(conn.execute("SELECT wal_boundary_lsn FROM cluster WHERE id = 1").fetchone()["wal_boundary_lsn"])
-    confirmed = int(row["confirmed_lsn"])
+    boundary = from_stored(conn.execute("SELECT wal_boundary_lsn FROM cluster WHERE id = 1").fetchone()["wal_boundary_lsn"])
+    confirmed = from_stored(row["confirmed_lsn"])
     return {
         "name": row["name"],
         "slot_name": row["slot_name"],
@@ -244,6 +251,7 @@ def update_subscription(conn: sqlite3.Connection, name: str, patch: dict[str, An
         if row is None:
             raise NotFound(f"订阅 {name} 不存在")
         merged = dict(row)
+        merged["confirmed_lsn"] = from_stored(merged["confirmed_lsn"])
         for key in ("slot_name", "status", "confirmed_lsn", "note"):
             if key in patch:
                 value = patch[key]
@@ -263,7 +271,7 @@ def update_subscription(conn: sqlite3.Connection, name: str, patch: dict[str, An
             UPDATE subscriptions SET slot_name = ?, status = ?, confirmed_lsn = ?, note = ?, updated_at = ?
             WHERE name = ?
             """,
-            (merged["slot_name"], merged["status"], merged["confirmed_lsn"], merged["note"], now, name),
+            (merged["slot_name"], merged["status"], to_stored(merged["confirmed_lsn"]), merged["note"], now, name),
         )
         _touch(conn, now, f"订阅 {name} 已更新，旧预览失效", "subscription_updated")
         return get_subscription(conn, name)
@@ -823,7 +831,7 @@ def state_document(conn: sqlite3.Connection) -> dict[str, Any]:
     cluster = conn.execute("SELECT wal_boundary_lsn, revision FROM cluster WHERE id = 1").fetchone()
     return {
         "cluster": {
-            "wal_boundary_lsn": format_lsn(int(cluster["wal_boundary_lsn"])),
+            "wal_boundary_lsn": format_lsn(from_stored(cluster["wal_boundary_lsn"])),
             "revision": int(cluster["revision"]),
         },
         "faults": {

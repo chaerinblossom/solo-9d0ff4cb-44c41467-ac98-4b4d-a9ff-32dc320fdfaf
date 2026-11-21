@@ -7,20 +7,33 @@ from typing import Iterator
 
 from . import clock
 from .config import Settings
+from .lsn import to_stored
 
-SCHEMA = """
+# Schema history:
+#   v1: LSN columns stored the raw logical value with CHECK (lsn >= 0), which
+#       cannot represent LSNs >= 2**63 (e.g. 80000000/0) in SQLite's signed
+#       64-bit INTEGER.
+#   v2: LSN columns store the logical value biased by -2**63 (see app.lsn),
+#       covering the full uint64 range 0/0 .. FFFFFFFF/FFFFFFFF.  The old
+#       CHECK constraints are dropped because biased values may be negative.
+# initialize() migrates v1 databases in place; API/JSON values are unaffected.
+SCHEMA_VERSION = 2
+
+_CLUSTER_DDL = """
 CREATE TABLE IF NOT EXISTS cluster (
     id INTEGER PRIMARY KEY CHECK (id = 1),
-    wal_boundary_lsn INTEGER NOT NULL CHECK (wal_boundary_lsn >= 0),
+    wal_boundary_lsn INTEGER NOT NULL,
     revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
     updated_at INTEGER NOT NULL
 );
+"""
 
+_SLOTS_DDL = """
 CREATE TABLE IF NOT EXISTS slots (
     name TEXT PRIMARY KEY,
     slot_type TEXT NOT NULL CHECK (slot_type IN ('logical', 'physical')),
-    restart_lsn INTEGER NOT NULL CHECK (restart_lsn >= 0),
-    confirmed_flush_lsn INTEGER CHECK (confirmed_flush_lsn >= 0),
+    restart_lsn INTEGER NOT NULL,
+    confirmed_flush_lsn INTEGER,
     active INTEGER NOT NULL CHECK (active IN (0, 1)),
     disabled INTEGER NOT NULL CHECK (disabled IN (0, 1)),
     wal_status TEXT NOT NULL CHECK (wal_status IN ('reserved', 'extended', 'unreserved', 'lost')),
@@ -30,17 +43,25 @@ CREATE TABLE IF NOT EXISTS slots (
     CHECK (NOT (active = 1 AND disabled = 1)),
     CHECK (slot_type = 'physical' OR confirmed_flush_lsn IS NOT NULL)
 );
+"""
 
+_SUBSCRIPTIONS_DDL = """
 CREATE TABLE IF NOT EXISTS subscriptions (
     name TEXT PRIMARY KEY,
     slot_name TEXT REFERENCES slots(name) ON DELETE RESTRICT,
     status TEXT NOT NULL CHECK (status IN ('online', 'stalled', 'disabled')),
-    confirmed_lsn INTEGER NOT NULL CHECK (confirmed_lsn >= 0),
+    confirmed_lsn INTEGER NOT NULL,
     note TEXT,
     updated_at INTEGER NOT NULL,
     CHECK (status = 'disabled' OR slot_name IS NOT NULL)
 );
+"""
 
+SCHEMA = (
+    _CLUSTER_DDL
+    + _SLOTS_DDL
+    + _SUBSCRIPTIONS_DDL
+    + """
 CREATE TABLE IF NOT EXISTS previews (
     id TEXT PRIMARY KEY,
     status TEXT NOT NULL CHECK (
@@ -79,6 +100,7 @@ CREATE TABLE IF NOT EXISTS events (
 
 CREATE INDEX IF NOT EXISTS idx_events_at ON events(at DESC);
 """
+)
 
 
 def utc_now() -> int:
@@ -101,7 +123,80 @@ def connect(settings: Settings) -> sqlite3.Connection:
 
 def initialize(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA journal_mode = WAL")
+    _migrate_if_needed(conn)
     conn.executescript(SCHEMA)
+
+
+# ---------------------------------------------------------------------------
+# v1 -> v2 migration (LSN storage re-encoding)
+# ---------------------------------------------------------------------------
+
+# Signature of the v1 schema: LSN columns carried CHECK (lsn >= 0).  Its
+# presence -- not just user_version -- decides whether a rewrite is needed,
+# so a crash between schema creation and the version bump cannot cause a
+# double migration.
+_V1_CHECK_MARKER = "wal_boundary_lsn >= 0"
+
+_LSN_COLUMNS = {
+    "cluster": ("wal_boundary_lsn",),
+    "slots": ("restart_lsn", "confirmed_flush_lsn"),
+    "subscriptions": ("confirmed_lsn",),
+}
+
+_TABLE_COLUMNS = {
+    "cluster": ("id", "wal_boundary_lsn", "revision", "updated_at"),
+    "slots": (
+        "name", "slot_type", "restart_lsn", "confirmed_flush_lsn", "active",
+        "disabled", "wal_status", "plugin", "note", "updated_at",
+    ),
+    "subscriptions": ("name", "slot_name", "status", "confirmed_lsn", "note", "updated_at"),
+}
+
+
+def _migrate_if_needed(conn: sqlite3.Connection) -> None:
+    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if version >= SCHEMA_VERSION:
+        return
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cluster'"
+    ).fetchone()
+    if row is not None and _V1_CHECK_MARKER in (row["sql"] or ""):
+        _migrate_v1_to_v2(conn)
+    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+
+def _migrate_v1_to_v2(conn: sqlite3.Connection) -> None:
+    """Re-encode a v1 database in place.
+
+    v1 stored raw logical LSNs (all < 2**63); v2 stores them biased by
+    -2**63.  The three LSN-bearing tables are rebuilt to drop the old
+    ``CHECK (lsn >= 0)`` constraints, which would reject biased (negative)
+    values.  Previews, events and demo_state hold JSON/text only and are
+    left untouched, so pre-upgrade previews keep their fingerprint and stay
+    confirmable.
+    """
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        with transaction(conn):
+            for table in ("cluster", "slots", "subscriptions"):
+                conn.execute(f"ALTER TABLE {table} RENAME TO {table}_v1")
+            conn.execute(_CLUSTER_DDL)
+            conn.execute(_SLOTS_DDL)
+            conn.execute(_SUBSCRIPTIONS_DDL)
+            for table, columns in _TABLE_COLUMNS.items():
+                lsn_columns = set(_LSN_COLUMNS[table])
+                placeholders = ", ".join("?" for _ in columns)
+                insert = f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({placeholders})"
+                for old in conn.execute(f"SELECT * FROM {table}_v1").fetchall():
+                    values = [
+                        to_stored(int(old[col])) if col in lsn_columns and old[col] is not None else old[col]
+                        for col in columns
+                    ]
+                    conn.execute(insert, values)
+                conn.execute(f"DROP TABLE {table}_v1")
+            record_event(conn, "schema_migrated", detail={"from": 1, "to": SCHEMA_VERSION})
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
 
 
 def close(conn: sqlite3.Connection) -> None:
@@ -242,7 +337,7 @@ def ensure_cluster(conn: sqlite3.Connection, wal_boundary_lsn: int = WAL_BOUNDAR
     with transaction(conn):
         conn.execute(
             "INSERT OR IGNORE INTO cluster (id, wal_boundary_lsn, revision, updated_at) VALUES (1, ?, 1, ?)",
-            (wal_boundary_lsn, now),
+            (to_stored(wal_boundary_lsn), now),
         )
 
 
@@ -268,7 +363,7 @@ def seed(conn: sqlite3.Connection, *, reset: bool = False) -> None:
                 return
         conn.execute(
             "INSERT OR IGNORE INTO cluster (id, wal_boundary_lsn, revision, updated_at) VALUES (1, ?, 1, ?)",
-            (WAL_BOUNDARY, now),
+            (to_stored(WAL_BOUNDARY), now),
         )
         for slot in SEED_SLOTS:
             conn.execute(
@@ -281,8 +376,10 @@ def seed(conn: sqlite3.Connection, *, reset: bool = False) -> None:
                 (
                     slot["name"],
                     slot["slot_type"],
-                    slot["restart_lsn"],
-                    slot["confirmed_flush_lsn"],
+                    to_stored(slot["restart_lsn"]),
+                    to_stored(slot["confirmed_flush_lsn"])
+                    if slot["confirmed_flush_lsn"] is not None
+                    else None,
                     slot["active"],
                     slot["disabled"],
                     slot["wal_status"],
@@ -301,7 +398,7 @@ def seed(conn: sqlite3.Connection, *, reset: bool = False) -> None:
                     sub["name"],
                     sub["slot_name"],
                     sub["status"],
-                    sub["confirmed_lsn"],
+                    to_stored(sub["confirmed_lsn"]),
                     sub["note"],
                     now,
                 ),

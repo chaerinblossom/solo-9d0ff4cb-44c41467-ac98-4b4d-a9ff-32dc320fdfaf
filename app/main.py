@@ -13,7 +13,7 @@ from . import db, services
 from .analysis import build_inventory_view, load_snapshot, pending_cleanup_map
 from .config import Settings
 from .errors import Conflict, DrillError
-from .lsn import format_lsn
+from .lsn import format_lsn, from_stored
 from .schemas import (
     ClusterUpdate,
     PauseSubscriptionRequest,
@@ -63,7 +63,7 @@ async def lifespan(application: FastAPI):
 
 app = FastAPI(
     title="PostgreSQL 复制槽清理演练 API",
-    version="1.0.0",
+    version="1.1.0",
     description="值班 DBA 的复制槽清理演练沙盘：录入 WAL 边界/槽/订阅位点，"
     "计算占用与可释放范围，生成清理预览；确认需回传指纹，任何漂移整次拒绝；"
     "故障注入与崩溃恢复均不会留下半完成删除。",
@@ -135,7 +135,7 @@ def health(conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
 def read_cluster(conn: sqlite3.Connection = Depends(get_conn)) -> dict[str, Any]:
     row = conn.execute("SELECT wal_boundary_lsn, revision, updated_at FROM cluster WHERE id = 1").fetchone()
     return {
-        "wal_boundary_lsn": format_lsn(int(row["wal_boundary_lsn"])),
+        "wal_boundary_lsn": format_lsn(from_stored(row["wal_boundary_lsn"])),
         "revision": int(row["revision"]),
         "updated_at": int(row["updated_at"]),
     }

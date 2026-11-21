@@ -12,12 +12,25 @@ from app.analysis import (
     load_snapshot,
 )
 from app.config import Settings
-from app.lsn import format_lsn, human_bytes, parse_lsn
+from app.lsn import format_lsn, from_stored, human_bytes, parse_lsn, to_stored
 
 
 @pytest.mark.parametrize(
     "text,expected",
-    [("0/0", 0), ("0/1", 1), ("0/16B6C50", 23817296), ("1/0", 1 << 32), (" 0/A ", 10)],
+    [
+        ("0/0", 0),
+        ("0/1", 1),
+        ("0/16B6C50", 23817296),
+        ("1/0", 1 << 32),
+        (" 0/A ", 10),
+        # the full PostgreSQL uint64 range is accepted, including the
+        # previously mis-rejected 2**63 boundary
+        ("7FFFFFFF/FFFFFFFF", (1 << 63) - 1),
+        ("80000000/0", 1 << 63),
+        ("80000000/1", (1 << 63) + 1),
+        ("FFFFFFFF/FFFFFFFF", (1 << 64) - 1),
+        ("ffffffff/ffffffff", (1 << 64) - 1),
+    ],
 )
 def test_parse_lsn_valid(text, expected):
     assert parse_lsn(text) == expected
@@ -33,14 +46,40 @@ def test_parse_lsn_invalid(text):
 def test_parse_lsn_rejects_bool_and_overflow():
     with pytest.raises(ValueError):
         parse_lsn(True)
+    # beyond FFFFFFFF/FFFFFFFF is still rejected
     with pytest.raises(ValueError):
-        parse_lsn("FFFFFFFF/FFFFFFFF")
+        parse_lsn("100000000/0")
+    with pytest.raises(ValueError):
+        parse_lsn("0/100000000")
+    with pytest.raises(ValueError):
+        parse_lsn(1 << 64)
+    with pytest.raises(ValueError):
+        parse_lsn(str(1 << 64))
+    with pytest.raises(ValueError):
+        parse_lsn(-1)
+
+
+def test_lsn_storage_codec_roundtrip_full_range():
+    """The SQLite encoding must survive the whole uint64 range, ordered."""
+    for value in (0, 1, (1 << 63) - 1, 1 << 63, (1 << 64) - 1):
+        assert from_stored(to_stored(value)) == value
+    # biased encoding fits signed int64 and preserves ordering
+    stored = [to_stored(v) for v in (0, (1 << 63) - 1, 1 << 63, (1 << 64) - 1)]
+    assert all(-(1 << 63) <= s <= (1 << 63) - 1 for s in stored)
+    assert stored == sorted(stored)
+    with pytest.raises(ValueError):
+        to_stored(1 << 64)
+    with pytest.raises(ValueError):
+        from_stored(1 << 63)  # stored values are < 2**63 by construction
 
 
 def test_human_bytes():
     assert human_bytes(0) == "0 B"
     assert human_bytes(1536) == "1.5 KiB"
     assert human_bytes(16 * 1024 * 1024) == "16.0 MiB"
+    # spans above 2**63 format correctly (EiB range)
+    assert human_bytes((1 << 63) - 1) == "8.0 EiB"
+    assert human_bytes((1 << 64) - 1) == "16.0 EiB"
 
 
 @pytest.fixture()
